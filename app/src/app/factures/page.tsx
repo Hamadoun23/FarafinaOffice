@@ -6,8 +6,8 @@ import { Champ, Confirm, Ico, Modal, Chargement, Vide, toast } from "@/component
 import { DEVISES, jour, majChamp, montant, supprimer, useTable } from "@/lib/db";
 import { supabase } from "@/lib/supabase";
 import {
-  Facture, LigneFacture as Ligne, STATUTS_FACTURE as STATUTS,
-  numeroFacture, remiseLigne, soldeFacture, statutFacture as st, totalFacture, totalLigne,
+  Facture, LigneFacture as Ligne, MODES_PAIEMENT, Paiement, STATUTS_FACTURE as STATUTS,
+  numeroFacture, remiseLigne, soldeFacture, statutFacture as st, statutSelonPaiements, totalFacture, totalLigne,
 } from "@/lib/facture";
 type Client = { id: string; name: string; company: string | null; phone: string | null; email: string | null; country: string | null; reference: string };
 type Produit = { id: string; ref: string; fr_name: string; price: number | null };
@@ -22,6 +22,8 @@ type LigneForm = Omit<Ligne, "rate" | "qty" | "discount"> & {
   rate: number | string; qty: number | string; discount: number | string;
 };
 const n = (v: unknown) => Number(String(v ?? "").replace(",", ".")) || 0;
+/** Meme raison pour le montant d'un paiement. */
+type PaiementForm = Omit<Paiement, "amount"> & { amount: number | string };
 
 /** Nom, societe, reference et telephone d'un client, pour la recherche
     en tapant (datalist) : le nom seul ne suffit pas a distinguer deux
@@ -162,12 +164,17 @@ export default function Factures() {
                         <select value={f.status} style={{ padding: "6px 9px", fontSize: ".8rem" }}
                                 onChange={async (e) => {
                                   const v = e.target.value;
-                                  /* Payee => solde nul : on aligne le montant regle sur le
-                                     total plutot que de laisser un solde du fantome. */
-                                  const ok = v === "payee"
-                                    ? await majChamp("invoices", f.id, "paid_amount", total)
-                                        .then(() => majChamp("invoices", f.id, "status", v))
-                                    : await majChamp("invoices", f.id, "status", v);
+                                  /* Payee => solde nul : le reste du est encaisse comme un
+                                     paiement de plus, pour que l'historique tombe juste. */
+                                  if (v === "payee" && solde > 0) {
+                                    const { error } = await supabase.from("invoice_payments").insert({
+                                      invoice_id: f.id, amount: solde, method: "autre",
+                                      paid_on: new Date().toISOString().slice(0, 10),
+                                      note: "Solde encaisse en passant la facture a « Payee »",
+                                    });
+                                    if (error) return toast("Echec : " + error.message, "err");
+                                  }
+                                  const ok = await majChamp("invoices", f.id, "status", v);
                                   if (ok) { toast("Statut mis a jour."); charger(); }
                                 }}>
                           {STATUTS.map((s) => <option key={s.v} value={s.v}>{s.l}</option>)}
@@ -230,6 +237,8 @@ function Editeur({
 }) {
   const [f, setF] = useState<Partial<Facture>>({ ...facture });
   const [lignes, setLignes] = useState<LigneForm[]>([]);
+  const [paiements, setPaiements] = useState<PaiementForm[]>([]);
+  const [paiementsInitiaux, setPaiementsInitiaux] = useState<string[]>([]);
   const [envoi, setEnvoi] = useState(false);
   const set = (k: keyof Facture, v: unknown) => setF((x) => ({ ...x, [k]: v }));
 
@@ -240,22 +249,52 @@ function Editeur({
     }
     supabase.from("invoice_items").select("*").eq("invoice_id", facture.id).order("position")
       .then(({ data }) => setLignes(((data as Ligne[]) ?? []).map((l) => ({ ...l, discount_type: l.discount_type || "percent" }))));
+    supabase.from("invoice_payments").select("*").eq("invoice_id", facture.id)
+      .order("paid_on").order("created_at")
+      .then(({ data }) => {
+        const p = (data as Paiement[]) ?? [];
+        setPaiements(p);
+        setPaiementsInitiaux(p.map((x) => x.id!));
+      });
   }, [facture.id]);
 
   /* Les totaux se calculent sur des nombres propres : lignes garde le
      texte tel que tape (voir LigneForm), lignesNum le convertit. */
   const lignesNum = lignes.map((l) => ({ ...l, rate: n(l.rate), qty: n(l.qty), discount: n(l.discount) }));
   const total = totalFacture(lignesNum);
-  const solde = soldeFacture(total, n(f.paid_amount), f.status || "brouillon");
+  const paye = Math.round(paiements.reduce((s, p) => s + n(p.amount), 0) * 100) / 100;
+  const solde = soldeFacture(total, paye, f.status || "brouillon");
   const devise = f.currency || "USD";
 
   function majLigne(i: number, patch: Partial<LigneForm>) {
     setLignes((l) => l.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   }
 
-  /** Payee => solde nul : le montant regle suit le total, sans bloquer sa retouche. */
+  /* Chaque changement de paiement remet le statut en accord avec ce
+     qui est encaisse (partiellement payee, payee...). */
+  function changerPaiements(suivants: PaiementForm[]) {
+    setPaiements(suivants);
+    const cumul = suivants.reduce((s, p) => s + n(p.amount), 0);
+    setF((x) => ({ ...x, status: statutSelonPaiements(cumul, total, x.status || "brouillon") }));
+  }
+
+  function encaisser() {
+    const reste = Math.max(0, Math.round((total - paye) * 100) / 100);
+    changerPaiements([...paiements, {
+      paid_on: new Date().toISOString().slice(0, 10),
+      amount: reste || "", method: "especes", note: "",
+    }]);
+  }
+
+  /** Payee sans tout avoir encaisse : on propose le reste comme un paiement de plus. */
   function choisirStatut(v: string) {
-    setF((x) => ({ ...x, status: v, paid_amount: v === "payee" ? total : x.paid_amount }));
+    const reste = Math.round((total - paye) * 100) / 100;
+    if (v === "payee" && reste > 0) {
+      setPaiements((p) => [...p, {
+        paid_on: new Date().toISOString().slice(0, 10), amount: reste, method: "especes", note: "",
+      }]);
+    }
+    set("status", v);
   }
 
   /** Tape dans "Facturer a" ou "Telephone" et choisir une suggestion de
@@ -336,8 +375,9 @@ function Editeur({
       issue_date: f.issue_date || new Date().toISOString().slice(0, 10),
       due_date: f.due_date || null,
       currency: devise,
-      status: f.status || "brouillon",
-      paid_amount: n(f.paid_amount),
+      status: statutSelonPaiements(paye, total, f.status || "brouillon"),
+      // paid_amount n'est plus ecrit ici : le trigger le tient a jour
+      // a partir des paiements enregistres plus bas.
       note: f.note ?? "",
     };
 
@@ -367,6 +407,30 @@ function Editeur({
         }))
       );
       if (error) { setEnvoi(false); return toast("Lignes refusees : " + error.message, "err"); }
+    }
+
+    /* Paiements : on ne recree pas tout l'historique, on retire ceux
+       qui ont ete supprimes, on met a jour les autres, on ajoute les
+       nouveaux. Un montant vide ou nul est ignore. */
+    const valables = paiements.filter((p) => n(p.amount) > 0);
+    const gardes = new Set(valables.filter((p) => p.id).map((p) => p.id!));
+    const retires = paiementsInitiaux.filter((x) => !gardes.has(x));
+    const ligneP = (p: PaiementForm) => ({
+      invoice_id: id, paid_on: p.paid_on || new Date().toISOString().slice(0, 10),
+      amount: n(p.amount), method: p.method || "especes", note: p.note?.trim() ?? "",
+    });
+    if (retires.length) {
+      const { error } = await supabase.from("invoice_payments").delete().in("id", retires);
+      if (error) { setEnvoi(false); return toast("Paiements refuses : " + error.message, "err"); }
+    }
+    for (const p of valables.filter((x) => x.id)) {
+      const { error } = await supabase.from("invoice_payments").update(ligneP(p)).eq("id", p.id!);
+      if (error) { setEnvoi(false); return toast("Paiements refuses : " + error.message, "err"); }
+    }
+    const nouveaux = valables.filter((x) => !x.id);
+    if (nouveaux.length) {
+      const { error } = await supabase.from("invoice_payments").insert(nouveaux.map(ligneP));
+      if (error) { setEnvoi(false); return toast("Paiements refuses : " + error.message, "err"); }
     }
 
     setEnvoi(false);
@@ -528,12 +592,59 @@ function Editeur({
         <Ico n="plus" s={15} /> Ajouter une ligne
       </button>
 
+      {/* ---------- les paiements ---------- */}
+      <div className="section-t" style={{ marginTop: 22 }}>Paiements</div>
+      {paiements.length === 0 ? (
+        <p className="sub" style={{ margin: "0 0 10px" }}>
+          Aucun paiement encaisse. Le client peut regler en plusieurs fois : ajoutez chaque versement.
+        </p>
+      ) : (
+        <div style={{ display: "grid", gap: 10, marginBottom: 10 }}>
+          {paiements.map((p, i) => (
+            <div key={p.id ?? `nouveau-${i}`}
+                 style={{ border: "1px solid var(--line-2)", borderRadius: "var(--r-m)", padding: "10px 12px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <strong style={{ fontSize: ".82rem" }}>Paiement {i + 1}</strong>
+                <button className="btn btn--ghost btn--icon" title="Retirer ce paiement"
+                        onClick={() => changerPaiements(paiements.filter((_, j) => j !== i))}>
+                  <Ico n="trash" s={15} />
+                </button>
+              </div>
+              <div className="row--3" style={{ display: "grid", gap: 10 }}>
+                <Champ label="Date">
+                  <input type="date" value={p.paid_on}
+                         onChange={(e) => setPaiements((x) => x.map((y, j) => j === i ? { ...y, paid_on: e.target.value } : y))} />
+                </Champ>
+                <Champ label={`Montant (${devise})`}>
+                  <input className="num" inputMode="decimal" value={p.amount}
+                         onChange={(e) => changerPaiements(paiements.map((y, j) => j === i ? { ...y, amount: e.target.value.replace(",", ".") } : y))} />
+                </Champ>
+                <Champ label="Mode de paiement">
+                  <select value={p.method}
+                          onChange={(e) => setPaiements((x) => x.map((y, j) => j === i ? { ...y, method: e.target.value } : y))}>
+                    {MODES_PAIEMENT.map((m) => <option key={m.v} value={m.v}>{m.l}</option>)}
+                  </select>
+                </Champ>
+              </div>
+              <Champ label="Note (facultatif)">
+                <input value={p.note} placeholder="Ex. : verse par son frere, recu n° 12…"
+                       onChange={(e) => setPaiements((x) => x.map((y, j) => j === i ? { ...y, note: e.target.value } : y))} />
+              </Champ>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+        <button className="btn btn--sm" onClick={encaisser}>
+          <Ico n="plus" s={15} /> Encaisser un paiement
+        </button>
+        <span className="sub">
+          Deja regle <strong>{montant(paye, devise)}</strong> · reste <strong>{montant(Math.max(0, total - paye), devise)}</strong>
+        </span>
+      </div>
+
       <div className="row" style={{ marginTop: 18 }}>
-        <Champ label="Deja regle" aide={f.status === "payee" ? "Facture payee : aligne sur le total." : "Le solde du se calcule tout seul."}>
-          <input className="num" inputMode="decimal" value={f.paid_amount ?? 0}
-                 onChange={(e) => set("paid_amount", e.target.value.replace(",", "."))} />
-        </Champ>
-        <Champ label="Statut">
+        <Champ label="Statut" aide="Se met a jour seul selon les paiements encaisses.">
           <select value={f.status ?? "brouillon"} onChange={(e) => choisirStatut(e.target.value)}>
             {STATUTS.map((s) => <option key={s.v} value={s.v}>{s.l}</option>)}
           </select>

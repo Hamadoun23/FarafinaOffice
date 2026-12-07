@@ -9,6 +9,7 @@ export type Facture = {
   bill_to: string; bill_phone: string | null; bill_email: string | null; bill_address: string | null;
   bill_country: string | null; shipping_address: string | null;
   issue_date: string; due_date: string | null; currency: string; status: string;
+  /** Somme des paiements (invoice_payments), tenue par trigger : ne pas l'ecrire. */
   paid_amount: number; note: string; created_at: string;
 };
 
@@ -29,6 +30,39 @@ export const STATUTS_FACTURE = [
 ];
 
 export const statutFacture = (v: string) => STATUTS_FACTURE.find((s) => s.v === v);
+
+/** Un encaissement : la facture peut etre reglee en plusieurs fois. */
+export type Paiement = {
+  id?: string; invoice_id?: string; paid_on: string; amount: number;
+  method: string; note: string; created_at?: string;
+};
+
+export const MODES_PAIEMENT = [
+  { v: "especes", l: "Especes" },
+  { v: "orange_money", l: "Orange Money" },
+  { v: "moov_money", l: "Moov Money" },
+  { v: "wave", l: "Wave" },
+  { v: "virement", l: "Virement bancaire" },
+  { v: "cheque", l: "Cheque" },
+  { v: "carte", l: "Carte bancaire" },
+  { v: "transfert", l: "Transfert (Western Union, MoneyGram…)" },
+  { v: "autre", l: "Autre" },
+];
+
+export const modePaiement = (v: string) => MODES_PAIEMENT.find((m) => m.v === v)?.l ?? v;
+
+/**
+ * Le statut qui decoule des paiements : tout regle => payee, une partie
+ * => partiellement payee, plus rien => non payee. Une facture annulee ou
+ * encore en brouillon sans aucun paiement garde son statut.
+ */
+export function statutSelonPaiements(paye: number, total: number, actuel: string): string {
+  if (actuel === "annulee") return actuel;
+  if (total > 0 && paye >= total) return "payee";
+  if (paye > 0) return "partielle";
+  if (actuel === "payee" || actuel === "partielle") return "non_payee";
+  return actuel;
+}
 
 type LigneChiffree = { rate: number; qty: number; discount: number; discount_type?: TypeRemise };
 
